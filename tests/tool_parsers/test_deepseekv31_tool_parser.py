@@ -5,7 +5,11 @@ import json
 
 import pytest
 
-from tests.tool_parsers.utils import run_tool_extraction
+from tests.tool_parsers.utils import (
+    run_tool_extraction,
+    run_tool_extraction_streaming,
+    split_string_into_token_deltas,
+)
 from vllm.tokenizers import get_tokenizer
 from vllm.tool_parsers.deepseekv31_tool_parser import (
     DeepSeekV31ToolParser,
@@ -81,3 +85,32 @@ def test_extract_tool_calls_with_multiline_arguments(parser, streaming):
     assert [call.function.name for call in tool_calls] == ["foo", "bar"]
     assert json.loads(tool_calls[0].function.arguments) == args
     assert json.loads(tool_calls[1].function.arguments) == {"y": 2}
+
+
+@pytest.mark.parametrize("tokens_per_delta", [1, 3, 8, 1000])
+def test_streaming_with_several_tokens_per_delta(parser, tokens_per_delta):
+    """A delta can carry any number of tokens (--stream-interval, speculative
+    decoding), so several markers can arrive at once."""
+    model_output = (
+        "Let me check."
+        "<｜tool▁calls▁begin｜>"
+        '<｜tool▁call▁begin｜>foo<｜tool▁sep｜>{"x": 1, "y": "a b"}<｜tool▁call▁end｜>'
+        '<｜tool▁call▁begin｜>bar<｜tool▁sep｜>{"z": [2, 3]}<｜tool▁call▁end｜>'
+        "<｜tool▁calls▁end｜>"
+        " Done."  # dropped, as in the non-streaming path
+    )
+    tokens = split_string_into_token_deltas(parser.model_tokenizer, model_output)
+    deltas = [
+        "".join(tokens[i : i + tokens_per_delta])
+        for i in range(0, len(tokens), tokens_per_delta)
+    ]
+
+    result = run_tool_extraction_streaming(
+        parser, deltas, assert_one_tool_per_delta=False
+    )
+
+    assert result.other_content == "Let me check."
+    assert [(c.function.name, c.function.arguments) for c in result.tool_calls] == [
+        ("foo", '{"x": 1, "y": "a b"}'),
+        ("bar", '{"z": [2, 3]}'),
+    ]
